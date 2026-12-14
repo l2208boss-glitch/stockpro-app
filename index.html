@@ -1054,6 +1054,10 @@
             <div class="report-stat-val rsuccess" id="rStatEntradas">0</div>
           </div>
           <div class="report-stat">
+            <div class="report-stat-lbl">Ajustes de estoque (líquido)</div>
+            <div class="report-stat-val" id="rStatAjustes" title="Soma dos ajustes: contagens, ajuste manual e importações que substituem. Positivo = estoque subiu; negativo = baixou.">0</div>
+          </div>
+          <div class="report-stat">
             <div class="report-stat-lbl">Produto + Vendido</div>
             <div class="report-stat-val rprimary" id="rStatTop">—</div>
           </div>
@@ -1073,6 +1077,7 @@
                   <th>Produto</th>
                   <th>↑ Entradas</th>
                   <th>↓ Saídas</th>
+                  <th title="Correções de estoque: contagem, ajuste manual, importação">⚖️ Ajustes</th>
                   <th>Saldo Atual</th>
                   <th>Índice de Giro</th>
                 </tr>
@@ -9973,10 +9978,20 @@ async function executeImport() {
   if (btn) { btn.disabled = true; btn.textContent = '⏳ Importando...'; }
 
   try {
-    const BATCH_SIZE = 400;
+    const BATCH_SIZE = 400;   // operações por lote (cada produto pode gastar 2: produto + histórico)
     let batch = db.batch();
     let count = 0;
     let processed = 0;
+    const agoraImp = new Date().toISOString();
+    let seqHist = 0;
+    // Toda mudança de estoque deixa registro no histórico — importar não é exceção.
+    const registrar = (prod, tipo, qty, delta, saldo, obs) => {
+      if (!(Math.abs(qty) > 0)) return;
+      const id = Date.now() + (++seqHist) + Math.random();
+      batch.set(col('historico').doc(String(id)), { id, datetime: agoraImp, productId: prod.id, productName: prod.name,
+        emoji: prod.emoji || '📦', type: tipo, qty: Math.abs(qty), ...(tipo === 'ajuste' ? { delta } : {}), balance: saldo, obs, user: user.name });
+      count++;
+    };
 
     for (let i = 0; i < importData.length; i++) {
       const row = importData[i];
@@ -9986,9 +10001,16 @@ async function executeImport() {
         const upd = {};
         if (row.vencimento) upd.validade = row.vencimento;
         if (row.preco > 0)  upd.venda    = row.preco;
-        upd.qty = importMode === 'replace'
-          ? row.qty
-          : firebase.firestore.FieldValue.increment(row.qty);
+        const atual = Number((products.find(x => String(x.id) === String(row.existing.id)) || row.existing).qty) || 0;
+        if (importMode === 'replace') {
+          // "Substituir" vira a DIFERENÇA (increment), nunca um valor absoluto vindo da memória
+          const delta = Math.round((row.qty - atual) * 1000) / 1000;
+          if (delta !== 0) upd.qty = firebase.firestore.FieldValue.increment(delta);
+          registrar(row.existing, 'ajuste', delta, delta, row.qty, `Importação CSV (substituir): ${atual} → ${row.qty}`);
+        } else {
+          upd.qty = firebase.firestore.FieldValue.increment(row.qty);
+          registrar(row.existing, 'entrada', row.qty, row.qty, atual + row.qty, 'Importação CSV (somar ao estoque)');
+        }
         batch.update(docRef, upd);
       } else {
         const newId = Date.now() + i;
@@ -9999,6 +10021,7 @@ async function executeImport() {
           custo: 0, venda: row.preco || 0,
           qty: row.qty, validade: row.vencimento || null,
         });
+        registrar({ id: newId, name: row.nome, emoji: '📦' }, 'entrada', row.qty, row.qty, row.qty, 'Estoque inicial (importação CSV)');
       }
 
       count++;
@@ -10101,8 +10124,10 @@ async function confirmCopiar() {
 
     // 2. Gerar novos IDs e gravar produtos no destino
     const idMap = {}; // origemProdId → novoId
-    const batch1 = db.batch();
-    prodSnap.docs.forEach(doc => {
+    const origemNome = (filiais.find(f => f.id === origemId) || {}).nome || origemId;
+    const agoraCp = new Date().toISOString();
+    let batch1 = db.batch(), ops1 = 0, seqCp = 0;
+    for (const doc of prodSnap.docs) {
       const p = doc.data();
       const novoId = 'prod_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7);
       idMap[String(p.id !== undefined ? p.id : doc.id)] = novoId;
@@ -10111,9 +10136,16 @@ async function confirmCopiar() {
         custo: inclCustos ? (p.custo || 0) : 0,
         venda: inclCustos ? (p.venda || 0) : 0
       };
-      batch1.set(db.collection('lojas').doc(currentFilial.id).collection('produtos').doc(novoId), novoProd);
-    });
-    await batch1.commit();
+      batch1.set(db.collection('lojas').doc(currentFilial.id).collection('produtos').doc(novoId), novoProd); ops1++;
+      if (novoProd.qty > 0) {   // estoque que entrou por cópia também precisa de registro
+        const hid = Date.now() + (++seqCp) + Math.random();
+        batch1.set(db.collection('lojas').doc(currentFilial.id).collection('historico').doc(String(hid)), { id: hid, datetime: agoraCp,
+          productId: novoId, productName: novoProd.name, emoji: novoProd.emoji || '📦', type: 'entrada', qty: novoProd.qty,
+          balance: novoProd.qty, obs: `Estoque inicial (copiado de ${origemNome})`, user: user.name }); ops1++;
+      }
+      if (ops1 >= 400) { await batch1.commit(); batch1 = db.batch(); ops1 = 0; }
+    }
+    if (ops1 > 0) await batch1.commit();
 
     // 3. Copiar fotos (em batches de 200 para respeitar limite do Firestore)
     if (inclFotos) {
@@ -10967,14 +10999,16 @@ function renderReports() {
   // Agrega por produto
   const prodMap = {};
   products.forEach(p => {
-    prodMap[p.id] = { id: p.id, name: p.name, emoji: p.emoji || '📦', saidas: 0, entradas: 0, saldo: p.qty };
+    prodMap[p.id] = { id: p.id, name: p.name, emoji: p.emoji || '📦', saidas: 0, entradas: 0, ajustes: 0, saldo: p.qty };
   });
   rows.forEach(r => {
     if (!prodMap[r.productId]) {
-      prodMap[r.productId] = { id: r.productId, name: r.productName, emoji: r.emoji || '📦', saidas: 0, entradas: 0, saldo: 0 };
+      prodMap[r.productId] = { id: r.productId, name: r.productName, emoji: r.emoji || '📦', saidas: 0, entradas: 0, ajustes: 0, saldo: 0 };
     }
     if (r.type === 'saida')   prodMap[r.productId].saidas   += r.qty;
     if (r.type === 'entrada') prodMap[r.productId].entradas += r.qty;
+    // ajuste guarda o sinal em `delta` (qty é o módulo)
+    if (r.type === 'ajuste')  prodMap[r.productId].ajustes  += (r.delta != null ? Number(r.delta) : 0);
   });
 
   const prodList  = Object.values(prodMap).sort((a, b) => b.saidas - a.saidas);
@@ -10983,11 +11017,15 @@ function renderReports() {
 
   const totalSaidas   = saidas.reduce((s, r) => s + r.qty, 0);
   const totalEntradas = entradas.reduce((s, r) => s + r.qty, 0);
+  const totalAjustes  = Math.round(rows.filter(r => r.type === 'ajuste').reduce((s, r) => s + (r.delta != null ? Number(r.delta) : 0), 0) * 1000) / 1000;
   const topProd = prodList.find(p => p.saidas > 0);
 
   // Stats
   document.getElementById('rStatSaidas').textContent   = totalSaidas.toLocaleString('pt-BR');
   document.getElementById('rStatEntradas').textContent = totalEntradas.toLocaleString('pt-BR');
+  const eAj = document.getElementById('rStatAjustes');
+  eAj.textContent = (totalAjustes > 0 ? '+' : '') + totalAjustes.toLocaleString('pt-BR');
+  eAj.style.color = totalAjustes < 0 ? 'var(--danger)' : totalAjustes > 0 ? 'var(--success)' : '';
   document.getElementById('rStatTop').textContent      = topProd ? `${topProd.emoji} ${topProd.name}` : '—';
 
   // Gráfico de barras — top 10
@@ -11003,7 +11041,7 @@ function renderReports() {
   document.getElementById('rChartRows').innerHTML = barRows;
 
   // Tabela detalhada — todos com movimentação
-  const tableProds = prodList.filter(p => p.saidas > 0 || p.entradas > 0);
+  const tableProds = prodList.filter(p => p.saidas > 0 || p.entradas > 0 || Math.abs(p.ajustes) >= 0.001);
   const tableRows = tableProds.length ? tableProds.map(p => {
     const giroNum = p.saldo > 0 ? p.saidas / p.saldo : null;
     const giroTxt = giroNum !== null ? giroNum.toFixed(2) + '×' : p.saidas > 0 ? '∞' : '0.00×';
@@ -11012,10 +11050,11 @@ function renderReports() {
       <td><span style="font-size:15px">${p.emoji}</span> ${p.name}</td>
       <td style="color:var(--success);font-weight:700">+${p.entradas}</td>
       <td style="color:var(--danger);font-weight:700">-${p.saidas}</td>
+      <td style="font-weight:700;color:${p.ajustes < 0 ? 'var(--danger)' : p.ajustes > 0 ? 'var(--success)' : 'var(--text-3)'}">${Math.abs(p.ajustes) < 0.001 ? '—' : (p.ajustes > 0 ? '+' : '') + Math.round(p.ajustes * 1000) / 1000}</td>
       <td style="font-weight:600">${p.saldo}</td>
       <td style="font-weight:700;color:${giroColor}">${giroTxt}</td>
     </tr>`;
-  }).join('') : '<tr><td colspan="5" style="text-align:center;color:var(--text-2);padding:20px">Sem movimentações no período.</td></tr>';
+  }).join('') : '<tr><td colspan="6" style="text-align:center;color:var(--text-2);padding:20px">Sem movimentações no período.</td></tr>';
   document.getElementById('rTableBody').innerHTML = tableRows;
 }
 
