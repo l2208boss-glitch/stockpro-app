@@ -115,6 +115,16 @@ aparecer até a versão subir para v132.)
 - `fixPricesToVenda` (removida) passava custo → venda e zerava o custo de todo produto com
   venda vazia, a cada sessão do admin. Insumos/matéria-prima têm custo e não têm venda.
 
+## Histórico: todo movimento registra ANTES e DEPOIS
+
+- Todo lançamento em `historico` grava `antes` (saldo antes) e `balance` (depois); ajuste
+  guarda o sinal em `delta` (`qty` é o módulo). A tabela mostra "antes → depois" e usa
+  `_antesDe(r)` para registros antigos (calcula e marca com ~).
+- Qualquer código novo que mude `qty` DEVE gravar um lançamento no histórico com `antes`
+  (importar CSV, copiar de filial, contagem, ajuste, entrada, saída, venda). Mudar estoque
+  sem registro é bug. Relatórios somam `ajuste` pelo `delta`.
+- Venda no caixa grava o saldo real (antes − qtd), sem o limite em zero que a tela aplica.
+
 ## Publicar
 
 Mesclar na `main` publica sozinho pelo GitHub Pages (~1 minuto). Depois,
